@@ -227,10 +227,20 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             }
         viewModelScope.launch {
             val messages = repository.messages(conversation.id)
-            val lastUser = messages.lastOrNull { it.role == Role.USER } ?: return@launch
-            repository.deleteMessagesAfter(conversation.id, lastUser.id)
-            val history = repository.messages(conversation.id)
-            startGeneration(conversation, history, endpoint)
+            if (messages.none { it.role == Role.USER }) return@launch
+            // Resume the trailing failed assistant turn instead of deleting it. Its reasoning is
+            // carried into the new attempt, so "Try again" never throws away work the model
+            // already did. Failed turns are still excluded from the request history.
+            val resume = messages.lastOrNull()
+                ?.takeIf { it.role == Role.ASSISTANT && it.status != MessageStatus.COMPLETE }
+            if (resume == null) {
+                _ui.update { it.copy(error = "Only the latest response can be retried.") }
+                return@launch
+            }
+            val history = messages.filterNot {
+                it.role == Role.ASSISTANT && it.status != MessageStatus.COMPLETE
+            }
+            startGeneration(conversation, history, endpoint, resume)
         }
     }
 
@@ -238,11 +248,15 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         conversation: Conversation,
         initialHistory: List<ChatMessage>,
         endpoint: ResolvedEndpoint,
+        resume: ChatMessage? = null,
     ) {
         val settings = _ui.value.settings
         generationJob = viewModelScope.launch {
             var history = initialHistory
             var rounds = 0
+            var carry = resume?.let {
+                RoundCarry(messageId = it.id, text = it.text, reasoning = it.reasoning)
+            }
             val maxRounds = if (conversation.webToolsEnabled) {
                 settings.maxToolRounds.coerceIn(0, 8)
             } else {
@@ -254,7 +268,13 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             _ui.update {
                 it.copy(
                     isGenerating = true,
-                    streaming = null,
+                    streaming = resume?.let { message ->
+                        StreamingState(
+                            messageId = message.id,
+                            text = message.text,
+                            reasoning = message.reasoning,
+                        )
+                    },
                     toolActivities = emptyList(),
                     error = null,
                 )
@@ -263,11 +283,14 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 while (true) {
                     val toolsEnabled = conversation.webToolsEnabled &&
                         modelSupportsTools && rounds < maxRounds
-                    var round = runRound(conversation, history, endpoint, settings, toolsEnabled)
+                    var round = runRound(
+                        conversation, history, endpoint, settings, toolsEnabled, carry,
+                    )
+                    carry = null
                     round = retryRoundIfNeeded(
                         conversation, history, endpoint, settings, toolsEnabled, round,
                     )
-                    if (round.error != null || !round.hasOutput) {
+                    if (round.error != null || !round.producedOutput) {
                         val errorMessage = round.error ?: emptyResponseMessage(round)
                         val errorReply = ChatMessage(
                             id = round.messageId,
@@ -366,7 +389,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             round = finalRound,
                         )
                         val finalError = finalRound.error
-                            ?: emptyResponseMessage(finalRound).takeIf { !finalRound.hasOutput }
+                            ?: emptyResponseMessage(finalRound).takeIf { !finalRound.producedOutput }
                         repository.saveMessage(
                             ChatMessage(
                                 id = finalRound.messageId,
@@ -441,10 +464,19 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         endpoint: ResolvedEndpoint,
         settings: AppSettings,
         toolsEnabled: Boolean,
+        carry: RoundCarry? = null,
     ): RoundResult {
-        val messageId = repository.newMessageId()
-        val text = StringBuilder()
-        val reasoning = StringBuilder()
+        val messageId = carry?.messageId ?: repository.newMessageId()
+        val initialText = carry?.text.orEmpty()
+        val initialReasoning = carry?.reasoning.orEmpty()
+        // The combined builders are what the user sees; `newText` tracks only what this
+        // attempt produced so retries can tell whether the model actually answered this time.
+        val text = StringBuilder(initialText)
+        val reasoning = StringBuilder(initialReasoning)
+        val newText = StringBuilder()
+        // Carried content is kept visually separate from what the new attempt produces.
+        var textNeedsSeparator = initialText.isNotBlank()
+        var reasoningNeedsSeparator = initialReasoning.isNotBlank()
         var usage: Usage? = null
         var error: String? = null
         val toolCalls = ToolCallAccumulator()
@@ -470,7 +502,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
         _ui.update {
             it.copy(
-                streaming = StreamingState(messageId),
+                streaming = StreamingState(
+                    messageId = messageId,
+                    text = initialText,
+                    reasoning = initialReasoning,
+                ),
                 isGenerating = true,
             )
         }
@@ -487,10 +523,19 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             ) { event ->
                 when (event) {
                     is ProviderEvent.TextDelta -> {
+                        if (textNeedsSeparator) {
+                            text.append("\n\n")
+                            textNeedsSeparator = false
+                        }
                         text.append(event.text)
+                        newText.append(event.text)
                         flush()
                     }
                     is ProviderEvent.ReasoningDelta -> {
+                        if (reasoningNeedsSeparator) {
+                            reasoning.append("\n\n")
+                            reasoningNeedsSeparator = false
+                        }
                         reasoning.append(event.text)
                         flush()
                     }
@@ -534,7 +579,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         // Some OpenAI-compatible hosts leak DeepSeek's DSML tool-call markup into the text
         // content instead of the structured tool_calls field. Recover it so the call still runs.
         val inline = DsmlToolCalls.extract(
-            text.toString(),
+            newText.toString(),
             allowedNames = if (toolsEnabled) request.tools.map { it.name }.toSet() else emptySet(),
         )
         val calls = if (toolsEnabled) {
@@ -547,19 +592,25 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             // without a matching tool result makes the next request invalid.
             emptyList()
         }
-        val hasOutput = inline.text.isNotBlank() || calls.isNotEmpty()
+        val producedOutput = inline.text.isNotBlank() || calls.isNotEmpty()
+        val combinedText = when {
+            initialText.isBlank() -> inline.text
+            inline.text.isBlank() -> initialText
+            else -> initialText + "\n\n" + inline.text
+        }
         return RoundResult(
             messageId = messageId,
-            text = inline.text,
+            text = combinedText,
             reasoning = reasoning.toString(),
             usage = usage,
             toolCalls = calls,
             error = error,
             stopReason = stream?.stopReason,
             completed = stream?.completed ?: false,
+            producedOutput = producedOutput,
             // A response with no answer text and no tool call is almost always a premature stop.
             // Retry it, but only when the failure itself looks transient.
-            retryable = !hasOutput && when {
+            retryable = !producedOutput && when {
                 failure != null -> isRetryableFailure(failure)
                 error != null -> stream?.completed == false
                 else -> true
@@ -584,17 +635,21 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         var attempt = 0
         while (current.retryable && attempt < MAX_EMPTY_RESPONSE_RETRIES) {
             attempt++
-            // Keep the "Thinking…" indicator alive between attempts instead of briefly
-            // dropping back to the empty state while the fresh request starts.
-            _ui.update { state ->
-                state.copy(
-                    streaming = StreamingState(
-                        state.streaming?.messageId ?: repository.newMessageId(),
-                    ),
-                )
-            }
+            // Keep the failed attempt's reasoning on screen and carry it into the next one, so
+            // retries never erase thinking the model already did.
             delay(EMPTY_RESPONSE_RETRY_DELAY_MS * attempt)
-            current = runRound(conversation, history, endpoint, settings, toolsEnabled)
+            current = runRound(
+                conversation,
+                history,
+                endpoint,
+                settings,
+                toolsEnabled,
+                carry = RoundCarry(
+                    messageId = current.messageId,
+                    text = current.text,
+                    reasoning = current.reasoning,
+                ),
+            )
         }
         return current
     }
@@ -639,6 +694,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             recent = recent.drop(1)
         }
         var messages = recent.mapNotNull { message ->
+            // Failed assistant turns stay in the transcript for the user (including their
+            // reasoning) but must not be sent back as if they were part of the conversation.
+            if (message.role == Role.ASSISTANT && message.status == MessageStatus.ERROR) {
+                return@mapNotNull null
+            }
             val blocks = message.blocks.mapNotNull { block ->
                 when (block) {
                     is ContentBlock.Text -> block.text.takeIf { it.isNotBlank() }?.let {
@@ -1001,6 +1061,12 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         else -> "Running $name"
     }
 
+    private data class RoundCarry(
+        val messageId: String,
+        val text: String,
+        val reasoning: String,
+    )
+
     private data class RoundResult(
         val messageId: String,
         val text: String,
@@ -1010,10 +1076,9 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         val error: String?,
         val stopReason: String? = null,
         val completed: Boolean = true,
+        val producedOutput: Boolean = false,
         val retryable: Boolean = false,
-    ) {
-        val hasOutput: Boolean get() = text.isNotBlank() || toolCalls.isNotEmpty()
-    }
+    )
 
     override fun onCleared() {
         generationJob?.cancel()
@@ -1025,7 +1090,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         private const val MAX_DOCUMENTS = 4
 
         /** Extra attempts for reasoning-only or blank completions before reporting an error. */
-        private const val MAX_EMPTY_RESPONSE_RETRIES = 2
+        private const val MAX_EMPTY_RESPONSE_RETRIES = 3
         private const val EMPTY_RESPONSE_RETRY_DELAY_MS = 700L
 
         fun factory(container: AppContainer): ViewModelProvider.Factory =

@@ -132,6 +132,11 @@ class InferenceClientTest {
             "ok",
             events.filterIsInstance<ProviderEvent.TextDelta>().joinToString("") { it.text },
         )
+        // Retries must stay on the same OpenCode session so routing and caching stay stable.
+        val first = server.takeRequest()
+        val second = server.takeRequest()
+        assertEquals("ses_x", first.getHeader("x-opencode-session"))
+        assertEquals("ses_x", second.getHeader("x-opencode-session"))
     }
 
     @Test
